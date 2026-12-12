@@ -50,11 +50,67 @@ $SvcDsh     = 'DSHWeb'
 $SvcGateway = 'DSHGateway'
 $SvcCaddy   = 'DSHCaddy'
 
+# DSH_HOME is the directory the session logs actually live in.
+#
+# NEVER derive this from $env:USERPROFILE or $env:APPDATA. Services run as
+# LocalSystem, where both resolve under C:\Windows\System32\config\systemprofile.
+# A wrong DSH_HOME makes every existing session vanish from the UI or be
+# rejected as "corrupt session log", and the whole web app fails to load:
+#   workspace -> workspaceRegistry -> sessionController -> directoryPickerController
+#
+# Resolution order: $env:DSH_HOME, then <USERPROFILE>\.dsh, then a literal
+# fallback. The value is verified after install by reading it back from the
+# service registry.
+if ($env:DSH_HOME) {
+    $DshHome = $env:DSH_HOME
+} elseif ($env:USERPROFILE -and -not ($env:USERPROFILE -match 'systemprofile')) {
+    $DshHome = Join-Path $env:USERPROFILE '.dsh'
+} else {
+    $DshHome = 'C:\Users\Administrator\.dsh'
+}
+$DshHome = [System.IO.Path]::GetFullPath($DshHome)
+
 # ---- Output helpers ----
 function Write-Step($m) { Write-Host "[*] $m" -ForegroundColor Cyan }
 function Write-Ok($m)   { Write-Host "[+] $m" -ForegroundColor Green }
 function Write-Warn($m) { Write-Host "[!] $m" -ForegroundColor Yellow }
 function Write-Err($m)  { Write-Host "[x] $m" -ForegroundColor Red }
+
+# ---- Strict command runner ----
+# Native commands do not raise on a non-zero exit code. Every nssm call used to
+# end in "2>&1 | Out-Null", so a failed "nssm set" still printed "[+] registered"
+# and the operator moved on with a half-configured service. Invoke-Nssm keeps
+# the output and throws with it when the call fails.
+function Invoke-Nssm {
+    param(
+        [Parameter(Mandatory = $true, Position = 0)][string[]]$Arguments,
+        [switch]$AllowFail
+    )
+    $out  = (& $NssmExe @Arguments 2>&1 | Out-String).Trim()
+    $code = $LASTEXITCODE
+    if ($code -ne 0) {
+        if ($AllowFail) { return $out }
+        throw "nssm $($Arguments -join ' ') failed (exit $code): $out"
+    }
+    return $out
+}
+
+# Stop a service and wait until it is really stopped. Removing a *running*
+# service only marks it for deletion, and the following "nssm install" with the
+# same name then fails, so install must stop first instead of relying on luck.
+function Stop-SvcQuiet([string]$Name) {
+    $o = Get-CimInstance Win32_Service -Filter "Name='$Name'" -ErrorAction SilentlyContinue
+    if (-not $o -or $o.State -ne 'Running') { return }
+    Write-Step "Stopping $Name before removing it ..."
+    Invoke-Nssm @('stop', $Name) -AllowFail | Out-Null
+    $deadline = (Get-Date).AddSeconds(30)
+    while ((Get-Date) -lt $deadline) {
+        $o = Get-CimInstance Win32_Service -Filter "Name='$Name'" -ErrorAction SilentlyContinue
+        if (-not $o -or $o.State -eq 'Stopped') { return }
+        Start-Sleep -Milliseconds 500
+    }
+    Write-Warn "$Name is still running after 30s"
+}
 
 # ---- Basic checks ----
 function Test-Admin {
@@ -133,6 +189,18 @@ function Install-Services {
     if (-not (Test-Path $GwScript)) { Write-Err "Gateway script not found: $GwScript"; exit 1 }
     if (-not (Test-Path $Caddyfile)) { Write-Err "Caddyfile not found: $Caddyfile"; exit 1 }
 
+    # $env:APPDATA / $env:USERPROFILE are only correct when this runs elevated as
+    # a normal user. Under SYSTEM they resolve beneath systemprofile, which would
+    # write a DSH_HOME/USERPROFILE pair that loses every existing session.
+    $homeDir = Split-Path $DshHome -Parent
+    if ($env:USERPROFILE -ne $homeDir -or $env:APPDATA -ne (Join-Path $homeDir 'AppData\Roaming')) {
+        Write-Err "Refusing to install: USERPROFILE=$env:USERPROFILE / APPDATA=$env:APPDATA"
+        Write-Err "Expected them to be $homeDir."
+        Write-Err "Run from an elevated prompt as your own user, not as SYSTEM."
+        exit 1
+    }
+    Write-Ok "Identity OK - DSH_HOME will be pinned to $DshHome"
+
     # The gateway reads its password from the environment. Store it so the
     # service can start without an interactive session.
     $gwPass = $env:DSH_AUTH_PASS
@@ -153,67 +221,93 @@ function Install-Services {
 
     # --- 1. DSHWeb ---
     Write-Step "Registering $SvcDsh ..."
-    if (Test-ServiceExists $SvcDsh) { & $NssmExe remove $SvcDsh confirm 2>&1 | Out-Null; Start-Sleep -Seconds 1 }
+    Stop-SvcQuiet $SvcDsh
+    if (Test-ServiceExists $SvcDsh) { Invoke-Nssm @('remove', $SvcDsh, 'confirm') | Out-Null; Start-Sleep -Seconds 1 }
     $dshArgs = "`"$DshEntry`" web"
     foreach ($h in $TrustedHosts) { $dshArgs += " --trusted-host $h" }
     $dshArgs += " --public-url https://$LanIp/"
-    & $NssmExe install $SvcDsh $NodeExe 2>&1 | Out-Null
-    & $NssmExe set $SvcDsh AppParameters $dshArgs 2>&1 | Out-Null
-    & $NssmExe set $SvcDsh AppDirectory $env:USERPROFILE 2>&1 | Out-Null
-    & $NssmExe set $SvcDsh AppStdout "$LogDir\dsh.out.log" 2>&1 | Out-Null
-    & $NssmExe set $SvcDsh AppStderr "$LogDir\dsh.err.log" 2>&1 | Out-Null
-    & $NssmExe set $SvcDsh AppRotateFiles 1 2>&1 | Out-Null
-    & $NssmExe set $SvcDsh AppRotateOnline 1 2>&1 | Out-Null
-    & $NssmExe set $SvcDsh AppRotateBytes 10485760 2>&1 | Out-Null
-    & $NssmExe set $SvcDsh Start SERVICE_DEMAND_START 2>&1 | Out-Null
-    & $NssmExe set $SvcDsh AppExit Default Restart 2>&1 | Out-Null
-    & $NssmExe set $SvcDsh AppRestartDelay 5000 2>&1 | Out-Null
-    & $NssmExe set $SvcDsh AppEnvironmentExtra "DSH_HOME=$env:USERPROFILE\.dsh" "APPDATA=$env:APPDATA" "USERPROFILE=$env:USERPROFILE" "PATH=$env:PATH" 2>&1 | Out-Null
-    & $NssmExe set $SvcDsh DisplayName "DSH Web (DeepSeek Harness)" 2>&1 | Out-Null
-    & $NssmExe set $SvcDsh Description "DSH Web UI core, listening on 127.0.0.1:3080" 2>&1 | Out-Null
+    Invoke-Nssm @('install', $SvcDsh, $NodeExe) | Out-Null
+    Invoke-Nssm @('set', $SvcDsh, 'AppParameters', $dshArgs) | Out-Null
+    Invoke-Nssm @('set', $SvcDsh, 'AppDirectory', $env:USERPROFILE) | Out-Null
+    Invoke-Nssm @('set', $SvcDsh, 'AppStdout', "$LogDir\dsh.out.log") | Out-Null
+    Invoke-Nssm @('set', $SvcDsh, 'AppStderr', "$LogDir\dsh.err.log") | Out-Null
+    Invoke-Nssm @('set', $SvcDsh, 'AppRotateFiles', '1') | Out-Null
+    Invoke-Nssm @('set', $SvcDsh, 'AppRotateOnline', '1') | Out-Null
+    Invoke-Nssm @('set', $SvcDsh, 'AppRotateBytes', '10485760') | Out-Null
+    Invoke-Nssm @('set', $SvcDsh, 'Start', 'SERVICE_DEMAND_START') | Out-Null
+    Invoke-Nssm @('set', $SvcDsh, 'AppExit', 'Default', 'Restart') | Out-Null
+    Invoke-Nssm @('set', $SvcDsh, 'AppRestartDelay', '5000') | Out-Null
+
+    # The service account stays at LocalSystem (NSSM default). Confined modes
+    # (read-only / workspace-write) therefore stay unavailable, because a
+    # LocalSystem token has no logon SID and dsh-sandbox-windows-acl fails
+    # closed without one. That is an accepted state, not a bug: the fence only
+    # intersects WRITE access, so it never prevented reading
+    # .credentials.yaml anyway. Only DSH_HOME is pinned here.
+    $svcEnv = @(
+        "DSH_HOME=$DshHome"
+        "APPDATA=$env:APPDATA"
+        "USERPROFILE=$env:USERPROFILE"
+        "PATH=$env:PATH"
+    )
+    Invoke-Nssm (@('set', $SvcDsh, 'AppEnvironmentExtra') + $svcEnv) | Out-Null
+    Write-Warn "$SvcDsh will run as LocalSystem: workspace-write / read-only are unavailable. Use danger-full-access."
+
+    # "nssm set" succeeding is not the same as the value being right, and a
+    # wrong DSH_HOME loses every session, so read it back from the registry.
+    $envNow = Invoke-Nssm @('get', $SvcDsh, 'AppEnvironmentExtra')
+    if ($envNow -notmatch ('DSH_HOME=' + [regex]::Escape($DshHome) + '(\s|$)')) {
+        throw "$SvcDsh AppEnvironmentExtra has no DSH_HOME=$DshHome (got: $(($envNow -split "`r?`n") -join ' | '))"
+    }
+    Write-Ok "$SvcDsh DSH_HOME verified = $DshHome"
+
+    Invoke-Nssm @('set', $SvcDsh, 'DisplayName', 'DSH Web (DeepSeek Harness)') | Out-Null
+    Invoke-Nssm @('set', $SvcDsh, 'Description', 'DSH Web UI core, listening on 127.0.0.1:3080') | Out-Null
     Write-Ok "$SvcDsh registered"
 
     # --- 2. DSHGateway ---
     Write-Step "Registering $SvcGateway ..."
-    if (Test-ServiceExists $SvcGateway) { & $NssmExe remove $SvcGateway confirm 2>&1 | Out-Null; Start-Sleep -Seconds 1 }
-    & $NssmExe install $SvcGateway $NodeExe 2>&1 | Out-Null
-    & $NssmExe set $SvcGateway AppParameters "`"$GwScript`"" 2>&1 | Out-Null
-    & $NssmExe set $SvcGateway AppDirectory $RuntimeDir 2>&1 | Out-Null
-    & $NssmExe set $SvcGateway AppStdout "$LogDir\gateway.out.log" 2>&1 | Out-Null
-    & $NssmExe set $SvcGateway AppStderr "$LogDir\gateway.err.log" 2>&1 | Out-Null
-    & $NssmExe set $SvcGateway AppRotateFiles 1 2>&1 | Out-Null
-    & $NssmExe set $SvcGateway AppRotateOnline 1 2>&1 | Out-Null
-    & $NssmExe set $SvcGateway AppRotateBytes 10485760 2>&1 | Out-Null
-    & $NssmExe set $SvcGateway Start SERVICE_DEMAND_START 2>&1 | Out-Null
-    & $NssmExe set $SvcGateway AppExit Default Restart 2>&1 | Out-Null
-    & $NssmExe set $SvcGateway AppRestartDelay 5000 2>&1 | Out-Null
-    & $NssmExe set $SvcGateway DependOnService $SvcDsh 2>&1 | Out-Null
-    & $NssmExe set $SvcGateway DisplayName "DSH Auth Gateway" 2>&1 | Out-Null
-    & $NssmExe set $SvcGateway Description "Auth gateway with login page and cookie session, listening on 127.0.0.1:3081" 2>&1 | Out-Null
-    # Credentials passed as process environment, never stored in this repo
+    Stop-SvcQuiet $SvcGateway
+    if (Test-ServiceExists $SvcGateway) { Invoke-Nssm @('remove', $SvcGateway, 'confirm') | Out-Null; Start-Sleep -Seconds 1 }
+    Invoke-Nssm @('install', $SvcGateway, $NodeExe) | Out-Null
+    Invoke-Nssm @('set', $SvcGateway, 'AppParameters', "`"$GwScript`"") | Out-Null
+    Invoke-Nssm @('set', $SvcGateway, 'AppDirectory', $RuntimeDir) | Out-Null
+    Invoke-Nssm @('set', $SvcGateway, 'AppStdout', "$LogDir\gateway.out.log") | Out-Null
+    Invoke-Nssm @('set', $SvcGateway, 'AppStderr', "$LogDir\gateway.err.log") | Out-Null
+    Invoke-Nssm @('set', $SvcGateway, 'AppRotateFiles', '1') | Out-Null
+    Invoke-Nssm @('set', $SvcGateway, 'AppRotateOnline', '1') | Out-Null
+    Invoke-Nssm @('set', $SvcGateway, 'AppRotateBytes', '10485760') | Out-Null
+    Invoke-Nssm @('set', $SvcGateway, 'Start', 'SERVICE_DEMAND_START') | Out-Null
+    Invoke-Nssm @('set', $SvcGateway, 'AppExit', 'Default', 'Restart') | Out-Null
+    Invoke-Nssm @('set', $SvcGateway, 'AppRestartDelay', '5000') | Out-Null
+    Invoke-Nssm @('set', $SvcGateway, 'DependOnService', $SvcDsh) | Out-Null
+    Invoke-Nssm @('set', $SvcGateway, 'DisplayName', 'DSH Auth Gateway') | Out-Null
+    Invoke-Nssm @('set', $SvcGateway, 'Description', 'Auth gateway with login page and cookie session, listening on 127.0.0.1:3081') | Out-Null
+    # Credentials pass as process environment; no secret is stored in this repo.
     $gwEnv = @("DSH_AUTH_USER=$gwUser")
     if ($gwPass) { $gwEnv += "DSH_AUTH_PASS=$gwPass" }
-    & $NssmExe set $SvcGateway AppEnvironmentExtra $gwEnv 2>&1 | Out-Null
+    Invoke-Nssm (@('set', $SvcGateway, 'AppEnvironmentExtra') + $gwEnv) | Out-Null
     Write-Ok "$SvcGateway registered"
 
     # --- 3. DSHCaddy ---
     Write-Step "Registering $SvcCaddy ..."
-    if (Test-ServiceExists $SvcCaddy) { & $NssmExe remove $SvcCaddy confirm 2>&1 | Out-Null; Start-Sleep -Seconds 1 }
-    & $NssmExe install $SvcCaddy $CaddyExe 2>&1 | Out-Null
-    & $NssmExe set $SvcCaddy AppParameters "run --config `"$Caddyfile`"" 2>&1 | Out-Null
-    & $NssmExe set $SvcCaddy AppDirectory $RuntimeDir 2>&1 | Out-Null
-    & $NssmExe set $SvcCaddy AppStdout "$LogDir\caddy.out.log" 2>&1 | Out-Null
-    & $NssmExe set $SvcCaddy AppStderr "$LogDir\caddy.err.log" 2>&1 | Out-Null
-    & $NssmExe set $SvcCaddy AppRotateFiles 1 2>&1 | Out-Null
-    & $NssmExe set $SvcCaddy AppRotateOnline 1 2>&1 | Out-Null
-    & $NssmExe set $SvcCaddy AppRotateBytes 10485760 2>&1 | Out-Null
-    & $NssmExe set $SvcCaddy Start SERVICE_DEMAND_START 2>&1 | Out-Null
-    & $NssmExe set $SvcCaddy AppExit Default Restart 2>&1 | Out-Null
-    & $NssmExe set $SvcCaddy AppRestartDelay 5000 2>&1 | Out-Null
-    & $NssmExe set $SvcCaddy AppEnvironmentExtra "XDG_DATA_HOME=$CaddyData" "XDG_CONFIG_HOME=$CaddyCfg" 2>&1 | Out-Null
-    & $NssmExe set $SvcCaddy DependOnService $SvcGateway 2>&1 | Out-Null
-    & $NssmExe set $SvcCaddy DisplayName "DSH Caddy (HTTPS)" 2>&1 | Out-Null
-    & $NssmExe set $SvcCaddy Description "Caddy reverse proxy, HTTPS entry on port 443" 2>&1 | Out-Null
+    Stop-SvcQuiet $SvcCaddy
+    if (Test-ServiceExists $SvcCaddy) { Invoke-Nssm @('remove', $SvcCaddy, 'confirm') | Out-Null; Start-Sleep -Seconds 1 }
+    Invoke-Nssm @('install', $SvcCaddy, $CaddyExe) | Out-Null
+    Invoke-Nssm @('set', $SvcCaddy, 'AppParameters', "run --config `"$Caddyfile`"") | Out-Null
+    Invoke-Nssm @('set', $SvcCaddy, 'AppDirectory', $RuntimeDir) | Out-Null
+    Invoke-Nssm @('set', $SvcCaddy, 'AppStdout', "$LogDir\caddy.out.log") | Out-Null
+    Invoke-Nssm @('set', $SvcCaddy, 'AppStderr', "$LogDir\caddy.err.log") | Out-Null
+    Invoke-Nssm @('set', $SvcCaddy, 'AppRotateFiles', '1') | Out-Null
+    Invoke-Nssm @('set', $SvcCaddy, 'AppRotateOnline', '1') | Out-Null
+    Invoke-Nssm @('set', $SvcCaddy, 'AppRotateBytes', '10485760') | Out-Null
+    Invoke-Nssm @('set', $SvcCaddy, 'Start', 'SERVICE_DEMAND_START') | Out-Null
+    Invoke-Nssm @('set', $SvcCaddy, 'AppExit', 'Default', 'Restart') | Out-Null
+    Invoke-Nssm @('set', $SvcCaddy, 'AppRestartDelay', '5000') | Out-Null
+    Invoke-Nssm @('set', $SvcCaddy, 'AppEnvironmentExtra', "XDG_DATA_HOME=$CaddyData", "XDG_CONFIG_HOME=$CaddyCfg") | Out-Null
+    Invoke-Nssm @('set', $SvcCaddy, 'DependOnService', $SvcGateway) | Out-Null
+    Invoke-Nssm @('set', $SvcCaddy, 'DisplayName', 'DSH Caddy (HTTPS)') | Out-Null
+    Invoke-Nssm @('set', $SvcCaddy, 'Description', 'Caddy reverse proxy, HTTPS entry on port 443') | Out-Null
     Write-Ok "$SvcCaddy registered"
 
     Write-Host ''
@@ -228,9 +322,9 @@ function Uninstall-Services {
     foreach ($svc in @($SvcCaddy, $SvcGateway, $SvcDsh)) {
         if (Test-ServiceExists $svc) {
             Write-Step "Stopping and removing $svc ..."
-            & $NssmExe stop $svc 2>&1 | Out-Null
+            Invoke-Nssm @('stop', $svc) -AllowFail | Out-Null
             Start-Sleep -Seconds 2
-            & $NssmExe remove $svc confirm 2>&1 | Out-Null
+            Invoke-Nssm @('remove', $svc, 'confirm') | Out-Null
             Write-Ok "$svc removed"
         } else { Write-Warn "$svc does not exist" }
     }
@@ -258,7 +352,8 @@ function Start-Services {
     $failed = @()
 
     Write-Step "Starting $SvcDsh (dsh core) ..."
-    & $NssmExe start $SvcDsh 2>&1 | Out-Null
+    $m = Invoke-Nssm @('start', $SvcDsh) -AllowFail
+    if ($m) { Write-Host "    nssm: $m" -ForegroundColor DarkGray }
     if (Wait-PortListen 3080 45) { Write-Ok '3080 is listening' }
     else {
         Write-Err '3080 failed to start'
@@ -269,7 +364,8 @@ function Start-Services {
 
     if ($failed.Count -eq 0) {
         Write-Step "Starting $SvcGateway (auth gateway) ..."
-        & $NssmExe start $SvcGateway 2>&1 | Out-Null
+        $m = Invoke-Nssm @('start', $SvcGateway) -AllowFail
+        if ($m) { Write-Host "    nssm: $m" -ForegroundColor DarkGray }
         if (Wait-PortListen 3081 30) { Write-Ok '3081 is listening' }
         else {
             Write-Err '3081 failed to start'
@@ -281,7 +377,8 @@ function Start-Services {
 
     if ($failed.Count -eq 0) {
         Write-Step "Starting $SvcCaddy (HTTPS) ..."
-        & $NssmExe start $SvcCaddy 2>&1 | Out-Null
+        $m = Invoke-Nssm @('start', $SvcCaddy) -AllowFail
+        if ($m) { Write-Host "    nssm: $m" -ForegroundColor DarkGray }
         if (Wait-PortListen 443 40) { Write-Ok '443 is listening' }
         else {
             Write-Err '443 failed to start'
@@ -307,7 +404,7 @@ function Stop-Services {
     foreach ($svc in @($SvcCaddy, $SvcGateway, $SvcDsh)) {
         if (Test-ServiceExists $svc) {
             Write-Step "Stopping $svc ..."
-            & $NssmExe stop $svc 2>&1 | Out-Null
+            Invoke-Nssm @('stop', $svc) -AllowFail | Out-Null
         }
     }
     Start-Sleep -Seconds 2

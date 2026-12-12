@@ -81,7 +81,13 @@ dsh-init/
 ├── make-shortcut.ps1           create "DSH Console.lnk"
 ├── make-toggle-shortcut.ps1    create "DSH Toggle.lnk"
 ├── make-web-shortcut.ps1       create "DSH Web.lnk" (opens the site + token)
-└── make-icon.ps1               build dsh.ico and apply it to shortcuts
+├── make-icon.ps1               build dsh.ico and apply it to shortcuts
+│
+├── clean-dsh-workspace-acl.ps1 remove restricted-sandbox ACL residue
+│
+└── docs/
+    ├── session-corruption-recovery.md  "corrupt session log" / service-unavailable
+    └── sandbox-modes-analysis.md       why confined modes fail on Windows
 ```
 
 ### Runtime directory (NOT in this repo)
@@ -123,12 +129,13 @@ The password is never stored in this repo. Set it once, at user scope:
 
 Optional variables:
 
-| Variable            | Default        | Meaning                                              |
-| ------------------- | -------------- | ---------------------------------------------------- |
-| `DSH_AUTH_USER`     | `alice`        | Gateway username                                     |
-| `DSH_RUNTIME_DIR`   | `C:\Caddy`     | Where live config, certs and logs live               |
-| `DSH_LAN_IP`        | `192.168.1.100`| Address dsh advertises and shortcuts open            |
-| `DSH_TRUSTED_HOSTS` | `$DSH_LAN_IP`  | Comma-separated Host authorities dsh will accept      |
+| Variable            | Default              | Meaning                                          |
+| ------------------- | -------------------- | ------------------------------------------------ |
+| `DSH_AUTH_USER`     | `alice`              | Gateway username                                 |
+| `DSH_RUNTIME_DIR`   | `C:\Caddy`           | Where live config, certs and logs live           |
+| `DSH_HOME`          | `<USERPROFILE>\.dsh` | DSH state directory - see the warning below      |
+| `DSH_LAN_IP`        | `192.168.1.100`      | Address dsh advertises and shortcuts open        |
+| `DSH_TRUSTED_HOSTS` | `$DSH_LAN_IP`        | Comma-separated Host authorities dsh will accept |
 
 Example for a host at `192.168.1.50` reachable over a VPN on `10.8.0.x`:
 
@@ -136,6 +143,30 @@ Example for a host at `192.168.1.50` reachable over a VPN on `10.8.0.x`:
 [Environment]::SetEnvironmentVariable('DSH_LAN_IP', '192.168.1.50', 'User')
 [Environment]::SetEnvironmentVariable('DSH_TRUSTED_HOSTS', '192.168.1.50,10.8.0.0/24', 'User')
 ```
+
+> ### ⚠️ `DSH_HOME` is the single easiest way to break the whole UI
+>
+> Session logs live at `%DSH_HOME%\sessions\<encoded-cwd>\session-<id>\session.v4.jsonl.zstd`,
+> and each log's first line records the `cwd` it belongs to. If `DSH_HOME`
+> points somewhere other than where the sessions actually are, dsh throws
+> `corrupt session log`, the `workspace` extension fails to activate, and the
+> whole dependency chain collapses:
+>
+> ```
+> workspace -> workspaceRegistry -> sessionController -> directoryPickerController
+> ```
+>
+> The visible symptom is usually an unrelated-looking frontend error such as
+> `directoryPickerController is unavailable`.
+>
+> **Never derive `DSH_HOME` from `$env:APPDATA` or `$env:USERPROFILE` when
+> installing a service.** Services run as `LocalSystem`, where those resolve
+> under `C:\Windows\System32\config\systemprofile`. The install path therefore:
+>
+> - resolves `DSH_HOME` up front (env var, then `<USERPROFILE>\.dsh`)
+> - refuses to run if `USERPROFILE`/`APPDATA` disagree with it
+> - **reads the value back from the service registry after install** and throws
+>   if it does not match
 
 ### 3. Create the runtime directory and certificate
 
@@ -275,9 +306,20 @@ owning a domain and either a reachable port 80 or DNS-01 API access.
 | Script window flashes and closes | Run it in a terminal to see the error: `powershell -NoProfile -ExecutionPolicy Bypass -File .\dsh-console.ps1` |
 | Console shows no token | dsh has not written its startup log yet. Restart services, or read `C:\Caddy\logs\dsh.out.log` directly. |
 | Login always rejected | `DSH_AUTH_PASS` was not set when the service was installed. Set it and reinstall, or run `nssm set DSHGateway AppEnvironmentExtra "DSH_AUTH_USER=alice" "DSH_AUTH_PASS=..."`. |
+| `<service> is unavailable` in the UI | An extension failed to activate. Read `dsh.err.log` first - the frontend names the last link in the chain, not the first. Most often a session/workspace path mismatch: see [docs/session-corruption-recovery.md](docs/session-corruption-recovery.md). |
+| `no logon SID found among N token groups` | The service runs as `LocalSystem`, so the confined sandbox modes cannot start. This is expected; see [docs/sandbox-modes-analysis.md](docs/sandbox-modes-analysis.md). |
 
 Logs: `C:\Caddy\logs\dsh.err.log`, `gateway.err.log`, `caddy.err.log`.
 Service parameters: `nssm edit DSHGateway`, or `sc qc DSHWeb`.
+
+Two deeper write-ups live in `docs/`:
+
+- [Session corruption and recovery](docs/session-corruption-recovery.md) - the
+  `corrupt session log` failure, and how to repair multi-frame zstd session logs
+  without losing records.
+- [Sandbox modes analysis](docs/sandbox-modes-analysis.md) - why `read-only` /
+  `workspace-write` never start under `LocalSystem`, what the fence really
+  bounds, and why enabling it is a net security loss on Windows.
 
 ---
 
