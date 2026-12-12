@@ -1,0 +1,41 @@
+# ============================================================
+#  Caddyfile template for the DSH stack.
+#
+#  Deploy by copying this file to the runtime directory
+#  (default C:\Caddy\Caddyfile) and restarting DSHCaddy.
+#
+#  Chain:  browser --HTTPS:443--> Caddy --> auth gateway:3081 --> dsh:3080
+#
+#  Certificates are NOT in this repo: tls.crt / tls.key are
+#  generated locally and live only in the runtime directory.
+# ============================================================
+
+{
+	local_certs
+	admin off
+}
+
+# Single site on :443 with an explicitly loaded certificate that covers
+# every LAN / VPN address, so Caddy always serves a matching cert.
+:443 {
+	tls C:\Caddy\certs\dsh.crt C:\Caddy\certs\dsh.key
+
+	# Every request goes to the auth gateway (127.0.0.1:3081).
+	# The gateway owns the login page, cookie session and the hop to
+	# dsh (127.0.0.1:3080). Authentication happens there, so no
+	# basic_auth here and browsers never see a native auth dialog.
+	reverse_proxy 127.0.0.1:3081 {
+		# Preserve the browser Host header - dsh's authority fence
+		# compares it against the configured --trusted-host values.
+		header_up Host {host}
+		# Forward WebSocket upgrade headers untouched
+		header_up Upgrade {http.request.header.Upgrade}
+		header_up Connection {http.request.header.Connection}
+	}
+
+	# Internal use only; keeps request lines out of shared log tooling.
+	log {
+		output file C:\Caddy\access.log
+		format console
+	}
+}

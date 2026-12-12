@@ -1,0 +1,48 @@
+# ============================================================
+#  Secrets, certificates and runtime state MUST NOT be committed.
+#  The live runtime lives in C:\Caddy; this repo only holds the
+#  source that rebuilds it.
+# ============================================================
+
+# --- Private keys and certificates -------------------------
+*.key
+*.pem
+*.pfx
+*.p12
+*.crt
+*.cer
+certs/
+data/
+pki/
+
+# --- Credentials -------------------------------------------
+.credentials.yaml
+*.credentials
+.env
+.env.*
+secrets*
+*token*
+
+# --- Logs and runtime output -------------------------------
+logs/
+*.log
+run.out
+run.err
+gw.out
+gw.err
+guard.out
+guard.err
+console-error.log
+
+# --- Generated artifacts -----------------------------------
+*.ico
+*-preview.png
+
+# --- OS and editor noise -----------------------------------
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*~
